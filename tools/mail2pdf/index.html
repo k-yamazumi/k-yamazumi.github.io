@@ -146,7 +146,8 @@
             border-radius: 6px;
             background: #fff;
         }
-        .error-area h3 { color: #d13438; margin: 4px 0 8px; font-size: 1rem; }
+        .error-area summary { color: #d13438; font-weight: bold; font-size: 1rem; cursor: pointer; margin: 4px 0 8px; }
+        .error-area details[open] summary { margin-bottom: 8px; }
 
         /* ---------- PDF作成エリア ---------- */
         .action-area {
@@ -280,6 +281,7 @@
             padding-bottom: 15px;
             margin-bottom: 20px;
         }
+        .pdf-filename { display: inline-block; font-size: 0.75rem; color: #555; background-color: #e5e5e5; padding: 1px 6px; border-radius: 3px; margin-bottom: 4px; word-break: break-all; }
         .pdf-subject { font-size: 1.5rem; font-weight: bold; margin-bottom: 12px; }
 
         /* 送信者・宛先・日時：ラベル列を固定幅にし、値が折り返しても列を揃える */
@@ -296,6 +298,9 @@
         .pdf-body { font-size: 1rem; line-height: 1.5; overflow-wrap: break-word; }
         .pdf-body p, .pdf-body div { margin: 0 0 0.4em 0; padding: 0; line-height: 1.5; }
         .pdf-body img { max-width: 100%; height: auto; }
+        .embedded-images { margin-top: 1.2em; }
+        .embedded-image { margin: 0 0 1em 0; }
+        .embedded-image-name { font-size: 0.85rem; color: #666; margin-bottom: 0.3em; }
 
         .pdf-attachments {
             margin-top: 30px;
@@ -332,7 +337,7 @@
 
             /* 文字・画像・表の行は、ページの途中で切れないようにする */
             .pdf-body p,
-            .pdf-body div,
+            .pdf-body div:not(.embedded-images),
             .pdf-body tr,
             .pdf-body img,
             .pdf-body li,
@@ -360,17 +365,21 @@
 
     <!-- 1. ドラッグ＆ドロップエリア（クリックでも選択可能） -->
     <div class="drop-area" id="drop-area">
-        <p>ここに EML / MSG ファイルをドロップ</p>
+        <p>ここに EML / MSG / ALM ファイルをドロップ</p>
         <p style="font-size: 0.9rem; color: #888; margin-top: 5px;">(クリックして選択も可能)</p>
     </div>
     <!-- 実体のinputは非表示にし、ドロップエリアのクリックから開く -->
-    <input type="file" id="file-input" multiple accept=".eml,.msg" style="display:none;">
+    <input type="file" id="file-input" multiple accept=".eml,.msg,.alm" style="display:none;">
 
     <!-- 2. 設定エリア（ドロップエリアの下） -->
     <div class="settings-area">
         <label>
             <input type="checkbox" id="setting-image" checked>
             メール内の画像を表示する
+        </label>
+        <label>
+            <input type="checkbox" id="setting-filename">
+            ファイル名表示
         </label>
         <label>
             並び順:
@@ -438,6 +447,7 @@
     const dropArea = document.getElementById('drop-area');
     const fileInput = document.getElementById('file-input');
     const settingImage = document.getElementById('setting-image');
+    const settingFileName = document.getElementById('setting-filename');
     const settingSort = document.getElementById('setting-sort');
     const resetRow = document.getElementById('reset-row');
     const analyzeArea = document.getElementById('analyze-area');
@@ -521,10 +531,14 @@
                 let email;
                 if (ext === 'eml') {
                     email = await parseEml(file);
+                } else if (ext === 'alm') {
+                    // ALM は Shift_JIS の可能性があるため、UTF-8 に変換してから EML と同じ解析を使う
+                    const utf8File = await convertAlmToUtf8File(file);
+                    email = await parseEml(utf8File);
                 } else if (ext === 'msg') {
                     email = await parseMsg(file);
                 } else {
-                    throw new Error('未対応のファイル形式です (.eml / .msg のみ対応)');
+                    throw new Error('未対応のファイル形式です (.eml / .msg / .alm のみ対応)');
                 }
                 parsedEmails.push(email);
             } catch (err) {
@@ -624,6 +638,269 @@
     }
 
     // =========================================
+    // ALM解析下準備
+    // =========================================
+    // ① バイト列を区間ごとに復号して文字列にする
+    // ESC $ B 〜 ESC ( B の区間は ISO-2022-JP、それ以外は UTF-8 優先・ダメなら Shift_JIS
+    function decodeAlmBytes(raw) {
+        const ESC = 0x1b;
+        const parts = [];      // 復号済みの文字列
+        let jisMode = false;   // true: ISO-2022-JP の漢字モード中
+        let buf = [];          // 現在のモードのバイト列
+
+        const flush = () => {
+            if (buf.length === 0) return;
+            const bytes = Uint8Array.from(buf);
+            if (jisMode) {
+                // 漢字区間を ISO-2022-JP として復号するため、前後にエスケープを付ける
+                const wrapped = new Uint8Array(bytes.length + 6);
+                wrapped.set([ESC, 0x24, 0x42], 0);                // ESC $ B
+                wrapped.set(bytes, 3);
+                wrapped.set([ESC, 0x28, 0x42], 3 + bytes.length); // ESC ( B
+                parts.push(new TextDecoder('iso-2022-jp').decode(wrapped));
+            } else {
+                // 通常区間: UTF-8 として読めればUTF-8、ダメなら Shift_JIS
+                try {
+                    parts.push(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+                } catch (e) {
+                    parts.push(new TextDecoder('shift_jis').decode(bytes));
+                }
+            }
+            buf = [];
+        };
+
+        for (let i = 0; i < raw.length; i++) {
+            const b = raw[i];
+            if (b === ESC) {
+                const n1 = raw[i + 1];
+                const n2 = raw[i + 2];
+                // ESC $ B / ESC $ @ : 漢字モード開始
+                if (n1 === 0x24 && (n2 === 0x42 || n2 === 0x40)) {
+                    flush();
+                    jisMode = true;
+                    i += 2;
+                    continue;
+                }
+                // ESC ( B / ESC ( J : ASCII に戻す
+                if (n1 === 0x28 && (n2 === 0x42 || n2 === 0x4a)) {
+                    flush();
+                    jisMode = false;
+                    i += 2;
+                    continue;
+                }
+            }
+            buf.push(b);
+        }
+        flush();
+        return parts.join('');
+    }
+
+    // バイト列 → 「1文字=1バイト」の文字列（中身を壊さずに扱うため）
+    function bytesToStr(bytes) {
+        let s = '';
+        const chunk = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunk) {
+            s += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+        }
+        return s;
+    }
+
+    // 「1文字=1バイト」の文字列 → バイト列
+    function strToBytes(s) {
+        const out = new Uint8Array(s.length);
+        for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i) & 0xff;
+        return out;
+    }
+
+    // UTF-8 のバイト列を 76 文字ごとに改行した Base64 にする
+    function toBase64Lines(bytes) {
+        const b64 = btoa(bytesToStr(bytes));
+        return (b64.match(/.{1,76}/g) || []).join('\r\n');
+    }
+
+    // Quoted-Printable をバイト列に戻す
+    function qpToBytes(s) {
+        const t = s.replace(/=\r?\n/g, ''); // 行末の折り返しを除去
+        const out = [];
+        for (let i = 0; i < t.length; i++) {
+            const c = t.charCodeAt(i);
+            const hex = t.substr(i + 1, 2);
+            if (c === 0x3d && /^[0-9A-Fa-f]{2}$/.test(hex)) {
+                out.push(parseInt(hex, 16));
+                i += 2;
+            } else {
+                out.push(c & 0xff);
+            }
+        }
+        return Uint8Array.from(out);
+    }
+
+    // ヘッダーを ISO-2022-JP / Shift_JIS から UTF-8 に変換する（charset も utf-8 に書き換える）
+    function headerToUtf8Str(headerRaw) {
+        const text = decodeAlmBytes(strToBytes(headerRaw))
+            .replace(/charset\s*=\s*["']?[\w-]+["']?/gi, 'charset="utf-8"');
+        return bytesToStr(new TextEncoder().encode(text));
+    }
+
+    // 1つのパート（ヘッダー＋本文）を変換する。multipart は再帰的に処理する
+    // 転送メール（message/rfc822）は内側を展開し、本文と添付を同じ階層に並べ直す
+    async function convertEntity(s) {
+        // ヘッダーと本文の区切り（空行）を探す
+        const sepMatch = s.match(/\r?\n\r?\n/);
+        const headerRaw = sepMatch ? s.slice(0, sepMatch.index) : s;
+        const sep = sepMatch ? sepMatch[0] : '';
+        const bodyRaw = sepMatch ? s.slice(sepMatch.index + sep.length) : '';
+
+        const header = headerToUtf8Str(headerRaw);
+
+        const ctMatch = header.match(/Content-Type:\s*([^;\r\n]+)/i);
+        const ct = ctMatch ? ctMatch[1].trim().toLowerCase() : 'text/plain';
+        const cteMatch = header.match(/Content-Transfer-Encoding:\s*([^\s;\r\n]+)/i);
+        const cte = cteMatch ? cteMatch[1].toLowerCase() : '7bit';
+
+        // 添付ファイル（Content-Disposition: attachment や filename を持つもの）は本文を変換しない
+        const isAttachment = /Content-Disposition:\s*attachment/i.test(header)
+                        || /\bfilename\*?\s*=/i.test(header)
+                        || /\bname\s*=/i.test(header);
+
+        // multipart: 境界で分けて、各パートを再帰的に変換する
+        if (ct.startsWith('multipart/')) {
+            const bm = header.match(/boundary\s*=\s*"?([^";\r\n]+)"?/i);
+            if (!bm) return header + sep + bodyRaw;
+            const delim = '--' + bm[1];
+            const pieces = bodyRaw.split(delim);
+            let newBody = pieces[0];                           // 最初の区切りより前（前置き）はそのまま
+
+            for (let i = 1; i < pieces.length; i++) {
+                const p = pieces[i];
+                if (p.startsWith('--')) {                      // 終了区切り（--境界--）はそのまま
+                    newBody += delim + p;
+                    continue;
+                }
+                const lead = (p.match(/^\r?\n/) || [''])[0];    // 区切り直後の改行
+                const part = p.slice(lead.length);
+
+                if (partContentType(part) === 'message/rfc822') {
+                    // 転送メール: 内側を展開し、区切りごとに並べる
+                    const entities = await expandForwarded(part);
+                    for (const e of entities) newBody += delim + '\r\n' + e;
+                } else {
+                    newBody += delim + lead + await convertEntity(part);
+                }
+            }
+            return header + sep + newBody;
+        }
+
+        // 添付は中身を変えない（ヘッダーの文字コード変換のみ）
+        if (isAttachment) return header + sep + bodyRaw;
+
+        // テキスト以外（画像・その他）はそのまま
+        if (!ct.startsWith('text/')) return header + sep + bodyRaw;
+
+        // テキスト本文: 元のバイト列を取り出す
+        let bytes;
+        if (cte === 'base64') {
+            bytes = Uint8Array.from(atob(bodyRaw.replace(/\s+/g, '')), c => c.charCodeAt(0));
+        } else if (cte === 'quoted-printable') {
+            bytes = qpToBytes(bodyRaw);
+        } else {
+            bytes = strToBytes(bodyRaw);
+        }
+
+        // 区間ごとに正しい文字コードで復号し、UTF-8 の Base64 にする
+        const text = decodeAlmBytes(bytes);
+        const body64 = toBase64Lines(new TextEncoder().encode(text));
+
+        // 本文の転送方式を Base64 に書き換える
+        let newHeader = header.replace(/Content-Transfer-Encoding:[^\r\n]*/i,
+                                    'Content-Transfer-Encoding: base64');
+        if (!cteMatch) newHeader = header + '\r\nContent-Transfer-Encoding: base64';
+
+        return newHeader + (sep || '\r\n\r\n') + body64 + '\r\n';
+    }
+
+    // ALMファイルをUTF-8の File に変換する（EML と同じ解析に渡すため）
+    async function convertAlmToUtf8File(file) {
+        const raw = new Uint8Array(await file.arrayBuffer());
+        const out = await convertEntity(bytesToStr(raw));
+        console.log(out.slice(0, 3000)); // テスト用（後で消す）
+        return new File([strToBytes(out)], file.name, { type: 'message/rfc822' });
+    }
+
+    // パート文字列の Content-Type（小文字・パラメータなし）を返す
+    function partContentType(part) {
+        const m = part.match(/\r?\n\r?\n/);
+        const head = m ? part.slice(0, m.index) : part;
+        const c = head.match(/Content-Type:\s*([^;\r\n]+)/i);
+        return c ? c[1].trim().toLowerCase() : 'text/plain';
+    }
+
+    // 転送メール（message/rfc822）の中身を、外側の multipart に並べ直せる形のパート一覧にする
+    // 1) 件名・送信者・宛先・日付・本文を、UTF-8 の text/plain パートにまとめる
+    // 2) 内側にあった添付（本文以外）は、そのまま後ろに続ける
+    async function expandForwarded(part) {
+        // 内側のメール全体（rfc822 パートの本体）
+        const m = part.match(/\r?\n\r?\n/);
+        let innerRaw = m ? part.slice(m.index + m[0].length) : '';
+
+        // mbox 形式の区切り行（"From noto329@... Mon Jan 25 ..."）を取り除く
+        // この行があると PostalMime がヘッダーを読めず、件名や送信者が空になる
+        innerRaw = innerRaw.replace(/^(?:>*From [^\r\n]*\r?\n)+/, '');
+
+        // 内側も同じ変換（文字コード・Base64化）を通す
+        const innerConverted = await convertEntity(innerRaw);
+
+        // 変換済みの内側を PostalMime で読み、件名・本文などを取り出す
+        if (typeof window.PostalMime === 'undefined') {
+            throw new Error('EML解析ライブラリ(postal-mime.js)が読み込まれていません');
+        }
+        const parsed = await new window.PostalMime().parse(strToBytes(innerConverted).buffer);
+
+        const addr = a => Array.isArray(a)
+            ? a.map(x => formatAddr(x.name, x.address)).join(', ')
+            : (a ? formatAddr(a.name, a.address) : '');
+
+        const summary = [
+            '===== 転送されたメール =====',
+            `件名: ${parsed.subject || '(件名なし)'}`,
+            `送信者: ${addr(parsed.from) || '(不明)'}`,
+            `宛先: ${addr(parsed.to)}`,
+            `日付: ${parsed.date || '(不明)'}`,
+            '',
+            parsed.text || ''
+        ].join('\r\n');
+
+        const out = [
+            'Content-Type: text/plain; charset="utf-8"\r\n' +
+            'Content-Transfer-Encoding: base64\r\n\r\n' +
+            toBase64Lines(new TextEncoder().encode(summary)) + '\r\n'
+        ];
+
+        const ict = partContentType(innerConverted);
+        if (!ict.startsWith('multipart/') && !ict.startsWith('text/')) {
+            // 内側が単独の添付だった場合は、そのまま追加する
+            out.push(innerConverted);
+        }
+        return out.concat(innerNonTextParts(innerConverted));
+    }
+
+    // 変換済みの内側メールから、本文（text/*）以外のパートを取り出す
+    function innerNonTextParts(s) {
+        const m = s.match(/\r?\n\r?\n/);
+        if (!m) return [];
+        const header = s.slice(0, m.index);
+        const body = s.slice(m.index + m[0].length);
+        const bm = header.match(/boundary\s*=\s*"?([^";\r\n]+)"?/i);
+        if (!bm) return [];
+        const delim = '--' + bm[1];
+
+        return body.split(delim).slice(1)
+            .filter(p => !p.startsWith('--'))                                  // 終了区切りを除く
+            .map(p => p.slice((p.match(/^\r?\n/) || [''])[0].length))          // 区切り直後の改行を除く
+            .filter(e => !partContentType(e).startsWith('text/'));             // 本文以外（添付）だけ残す
+    }
+
+    // =========================================
     // EML解析（postal-mime.js）
     // =========================================
     async function parseEml(file) {
@@ -651,7 +928,7 @@
             from: formatAddress(parsed.from) || '(不明)',
             to: formatAddress(parsed.to),
             cc: formatAddress(parsed.cc),
-            bodyHtml: parsed.html || nl2br(escapeHtml(parsed.text || '')),
+            bodyHtml: (parsed.html || nl2br(escapeHtml(parsed.text || ''))) + buildAttachedImagesHtml(parsed.attachments),
             attachments: (parsed.attachments || []).map(a => a.filename || '不明なファイル')
         };
     }
@@ -762,7 +1039,7 @@
         // 2) バイト列で届いた場合
         // charset= の指定を、ASCII として読める windows-1252 で探す
         const ascii = new TextDecoder('windows-1252').decode(bytes);
-        const m = ascii.match(/charset\s*=\s*​["']?\s*​([\w-]+)/i);
+                const m = ascii.match(/charset\s*=\s*["']?\s*([\w-]+)/i);
 
         // 試す文字コードの順番
         const candidates = [];
@@ -789,6 +1066,49 @@
             binary += String.fromCharCode.apply(null, part);
         }
         return btoa(binary);
+    }
+
+    // 添付画像を本文の最後に並べるHTMLを作る（EML / ALM 共通）
+    // エラーが起きた画像は、表示にもエラーメッセージにも出さずにスキップする
+    function buildAttachedImagesHtml(attachments) {
+        // 拡張子から画像の MIME を決めるための表（MIME が汎用の場合の予備）
+        const extMime = {
+            png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
+            gif: 'image/gif', bmp: 'image/bmp', webp: 'image/webp', svg: 'image/svg+xml'
+        };
+        const items = [];
+
+        for (const a of attachments || []) {
+            try {
+                const name = a.filename || 'image';
+                const ext = (name.split('.').pop() || '').toLowerCase();
+                const mime = (a.mimeType || '').toLowerCase();
+
+                // 画像かどうかを判定（image/* または 拡張子が画像）
+                let imgMime = null;
+                if (mime.startsWith('image/')) imgMime = mime;
+                else if (mime === 'application/octet-stream' && extMime[ext]) imgMime = extMime[ext];
+                if (!imgMime) continue;
+
+                const bytes = new Uint8Array(a.content);
+                if (bytes.length === 0) continue;
+
+                const dataUrl = 'data:' + imgMime + ';base64,' + bytesToBase64(bytes);
+
+                // 表示に失敗した場合（onerror）は、この枠ごと削除する
+                items.push(
+                    `<div class="embedded-image">` +
+                    `<div class="embedded-image-name">${escapeHtml(name)}</div>` +
+                    `<img src="${dataUrl}" alt="${escapeHtml(name)}" onerror="this.parentNode.remove()">` +
+                    `</div>`
+                );
+            } catch (e) {
+                // この画像だけスキップ（エラー表示はしない）
+            }
+        }
+
+        if (items.length === 0) return '';
+        return `<div class="embedded-images"><hr>${items.join('')}</div>`;
     }
 
     // 文中の cid: 参照を、添付の画像を埋め込んだ data: 形式に置き換える
@@ -864,22 +1184,26 @@
             listArea.appendChild(div);
         });
 
-        // 読み込みに失敗したファイルは、別の枠に表示
+        // 読み込みに失敗したファイルは、別の枠に表示（折りたたみ可能）
         if (errorFiles.length > 0) {
             errorArea.classList.remove('hidden');
 
-            const title = document.createElement('h3');
-            title.textContent = '読み込みに失敗したファイル (スキップされました)';
-            errorArea.appendChild(title);
+            const details = document.createElement('details');
+            details.open = true;   // 初期表示は開いた状態
+
+            const summary = document.createElement('summary');
+            summary.textContent = `読み込みに失敗したファイル (スキップされました) ${errorFiles.length}件`;
+            details.appendChild(summary);
 
             errorFiles.forEach(err => {
                 const div = document.createElement('div');
                 div.className = 'list-item error';
                 div.innerHTML = `
                     <div class="list-subject">${escapeHtml(err.name)}</div>
-                    <div class="list-date">理由: ${escapeHtml(err.reason)}</div>`;
-                errorArea.appendChild(div);
+                    <div class="list-date">エラー: ${escapeHtml(err.reason)}</div>`;
+                details.appendChild(div);
             });
+            errorArea.appendChild(details);
         }
     }
 
@@ -919,10 +1243,24 @@
     // 次の描画フレームまで待つ（レイアウト確定のため）
     const nextFrame = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
 
-    // 画像の読み込み完了を待つ
+    // 画像の読み込み完了を待つ。壊れた埋め込み画像は枠ごと削除する
     function waitForImages(root) {
+        const removeIfBroken = img => {
+            if (img.naturalWidth === 0) {
+                const box = img.closest('.embedded-image');
+                if (box) box.remove();   // 添付画像の枠だけを削除（本文中の画像には触れない）
+            }
+        };
         return Promise.all([...root.querySelectorAll('img')].map(img =>
-            img.complete ? Promise.resolve() : new Promise(res => { img.onload = res; img.onerror = res; })
+            new Promise(res => {
+                if (img.complete) {
+                    removeIfBroken(img);
+                    res();
+                    return;
+                }
+                img.addEventListener('load', () => res(), { once: true });
+                img.addEventListener('error', () => { removeIfBroken(img); res(); }, { once: true });
+            })
         ));
     }
 
@@ -948,7 +1286,7 @@
     }
 
     // 1メール分のページ要素を作成
-    function buildPageElement(email, showImage) {
+    function buildPageElement(email, showImage, showFileName) {
         const page = document.createElement('div');
         page.className = 'pdf-page';
 
@@ -986,6 +1324,7 @@
 
         page.innerHTML = `
             <div class="pdf-header">
+                ${showFileName ? `<div class="pdf-filename">${escapeHtml(email.filename)}</div>` : ''}
                 <div class="pdf-subject">${escapeHtml(email.subject)}</div>
                 <div class="pdf-meta">
                     <div class="meta-row"><span class="meta-label">送信者</span><span class="meta-value">${escapeHtml(email.from)}</span></div>
@@ -1017,8 +1356,9 @@
         // 全メールを順に並べる
         renderContainer.innerHTML = '';
         const showImage = settingImage.checked;
+        const showFileName = settingFileName.checked;
         parsedEmails
-            .map(email => buildPageElement(email, showImage))
+            .map(email => buildPageElement(email, showImage, showFileName))
             .forEach(page => renderContainer.appendChild(page));
 
         // 描画と画像の読み込みが終わってから印刷ダイアログを開く
