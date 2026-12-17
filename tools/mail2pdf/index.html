@@ -742,6 +742,36 @@
         return bytesToStr(new TextEncoder().encode(text));
     }
 
+    // uuencode の1行（先頭の文字が長さ）をバイト列に戻す
+    function uudecodeToBytes(body) {
+        const out = [];
+        for (const line of body.split(/\r?\n/)) {
+            if (!line) continue;
+            const n = (line.charCodeAt(0) - 32) & 63;   // この行のバイト数
+            if (n === 0) break;                          // 長さ0の行で終了
+            const bytes = [];
+            for (let i = 1; i < line.length; i += 4) {
+                const c = [0, 1, 2, 3].map(k => ((line.charCodeAt(i + k) || 32) - 32) & 63);
+                bytes.push((c[0] << 2) | (c[1] >> 4),
+                           ((c[1] & 15) << 4) | (c[2] >> 2),
+                           ((c[2] & 3) << 6) | c[3]);
+            }
+            out.push(...bytes.slice(0, n));
+        }
+        return Uint8Array.from(out);
+    }
+
+    // 本文から「begin 666 ファイル名 ... end」のブロックを取り出す
+    function extractUuencode(text) {
+        const files = [];
+        const re = /^begin\s+\d{3}\s+([^\r\n]+)\r?\n([\s\S]*?)\r?\n`?end[ \t]*\r?$/gm;
+        const rest = text.replace(re, (whole, name, body) => {
+            files.push({ name: name.trim(), data: uudecodeToBytes(body) });
+            return '';   // 本文からは除く
+        });
+        return { text: rest, files: files };
+    }
+
     // 1つのパート（ヘッダー＋本文）を変換する。multipart は再帰的に処理する
     // 転送メール（message/rfc822）は内側を展開し、本文と添付を同じ階層に並べ直す
     async function convertEntity(s) {
@@ -791,6 +821,13 @@
             return header + sep + newBody;
         }
 
+        // 転送メール（message/rfc822）: 中身も一つのMIMEエンティティなので再帰的に変換する
+        if (ct === 'message/rfc822') {
+            // 引用されたmbox形式の区切り行（>From ... ）があれば除去してから解析する
+            const inner = bodyRaw.replace(/^(?:>*From [^\r\n]*\r?\n)+/, '');
+            return header + sep + convertEntity(inner);
+        }
+
         // 添付は中身を変えない（ヘッダーの文字コード変換のみ）
         if (isAttachment) return header + sep + bodyRaw;
 
@@ -809,13 +846,37 @@
 
         // 区間ごとに正しい文字コードで復号し、UTF-8 の Base64 にする
         const text = decodeAlmBytes(bytes);
-        const body64 = toBase64Lines(new TextEncoder().encode(text));
 
-        // 本文の転送方式を Base64 に書き換える
+        // uuencode の添付があれば、本文と添付（MIMEパート）に分けて組み直す
+        const uu = extractUuencode(text);
+        if (uu.files.length > 0) {
+            const b = 'UU' + Date.now().toString(36);   // MIME の境界文字列
+            const parts = [];
+            // 本文パート（UTF-8 の Base64）
+            parts.push('--' + b + '\r\nContent-Type: text/plain; charset="utf-8"\r\n'
+                     + 'Content-Transfer-Encoding: base64\r\n\r\n'
+                     + toBase64Lines(new TextEncoder().encode(uu.text)));
+            // 添付パート（ファイル名は RFC 2047 の UTF-8 Base64 で表す）
+            for (const f of uu.files) {
+                const encName = '=?utf-8?B?' + btoa(unescape(encodeURIComponent(f.name))) + '?=';
+                parts.push('--' + b + '\r\nContent-Type: application/octet-stream; name="' + encName + '"\r\n'
+                         + 'Content-Disposition: attachment; filename="' + encName + '"\r\n'
+                         + 'Content-Transfer-Encoding: base64\r\n\r\n'
+                         + toBase64Lines(f.data));
+            }
+            // 元のヘッダーの Content-Type と Content-Transfer-Encoding を差し替える
+            const h = header.replace(/Content-Type:[^\r\n]*(\r?\n[ \t][^\r\n]*)*/i, '')
+                            .replace(/Content-Transfer-Encoding:[^\r\n]*/i, '')
+                            .replace(/\r?\n\s*$/, '');
+            const newHeader = h + '\r\nContent-Type: multipart/mixed; boundary="' + b + '"';
+            return newHeader + (sep || '\r\n\r\n') + parts.join('\r\n') + '\r\n--' + b + '--\r\n';
+        }
+
+        // 通常の本文（添付なし）は従来どおり Base64 にする
+        const body64 = toBase64Lines(new TextEncoder().encode(text));
         let newHeader = header.replace(/Content-Transfer-Encoding:[^\r\n]*/i,
                                     'Content-Transfer-Encoding: base64');
         if (!cteMatch) newHeader = header + '\r\nContent-Transfer-Encoding: base64';
-
         return newHeader + (sep || '\r\n\r\n') + body64 + '\r\n';
     }
 
